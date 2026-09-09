@@ -31,6 +31,7 @@ import subprocess
 import re
 import requests
 import sys
+import time
 import yaml
 from collections import namedtuple
 
@@ -44,15 +45,8 @@ pkg_allowed_list = [
     'openssl'  # contains a symlink which is broken currently
 ]
 
-# List of packages with no valid changelog. We only have gnutls-bin for the
-# moment. It does not have a valid changelog as
-# /usr/share/doc/gnutls-bin/changelog.Debian.gz is a symlink to
-# ../libgnutls-dane0/changelog.Debian.gz which is in turn a symlink to
-# ../libgnutls30/changelog.Debian.gz. However, libgnutls-dane0 is not in the
-# base (removed by 400-trim-pkcs-11.chroot) so the chain is broken. This is ok
-# as anyway we will get the changes from libgnutls30.
-pkg_no_changelog = ['gnutls-bin']
-
+# List of packages with no valid changelog.
+pkg_no_changelog = []
 
 # Returns a dictionary from package name to version, using
 # the packages section.
@@ -84,7 +78,7 @@ def get_changelog_from_file(docs_d, pkg):
         with gzip.open(chl_path) as chl_fh:
             return chl_fh.read().decode('utf-8')
     else:
-        raise FileNotFoundError(f"no supported changelog found for package {pkg}")
+        raise FileNotFoundError("no supported changelog found for package " + pkg)
 
 
 def get_changelog_from_url(pkg, new_v, on_lp):
@@ -100,11 +94,28 @@ def get_changelog_from_url(pkg, new_v, on_lp):
     else:
         url += safe_name[0]
     url += '/' + safe_name + '/' + new_v + '/changelog'
-    changelog_r = requests.get(url)
-    if changelog_r.status_code != requests.codes.ok:
-        raise Exception(f'No changelog found in {url} - status: {changelog_r.status_code}')
 
-    return changelog_r.text
+    # changelogs.ubuntu.com will return 503 sometimes and it works to
+    # try again, 503 is temporarily unavailable and happens for some short
+    # periods. We allow up to 3 tries, with 5 seconds in between to improve
+    # robustness.
+    max_retries = 3
+    retry_delay = 5
+    status = 0
+    for _ in range(max_retries):
+        changelog_r = requests.get(url)
+        if changelog_r.status_code == requests.codes.ok:
+            return changelog_r.text
+
+        status = changelog_r.status_code
+        if changelog_r.status_code == 503:
+            print('No changelog found in ' + url + ' - status:' +
+                  str(changelog_r.status_code) + ', retrying in ' +
+                  str(retry_delay) + ' seconds')
+            time.sleep(retry_delay)
+        else:
+            break
+    raise Exception('No changelog found in ' + url + ' - status:' + str(status))
 
 
 # Exception thrown for packages with no local or remote changelog
@@ -127,7 +138,7 @@ def get_changes_for_version(docs_d, pkg, old_v, new_v, indent, on_lp):
         changelog = get_changelog_from_file(docs_d, pkg)
     except Exception:
         if re.match(r'.*\+esm[0-9]*$', new_v) or package_name(pkg) in pkg_no_changelog:
-            raise PackageNoChangelog(f'package {pkg} does not have changelog')
+            raise PackageNoChangelog('package ' + pkg + ' does not have changelog')
         changelog = get_changelog_from_url(pkg, new_v, on_lp)
 
     source_pkg = changelog[0:changelog.find(' ')]
@@ -187,19 +198,19 @@ def compare_manifests(old_manifest_p, new_manifest_p, docs_d, on_lp):
                     print(e)
                 except NoOldChange as e:
                     print(e)
-                    changes += f'{pkg} ({new_v}): new primed package\n\n'
+                    changes += pkg + ' (' + new_v + '): new primed package\n\n'
         except KeyError:
-            changes += f'{pkg} ({new_v}): new primed package\n\n'
+            changes += pkg + ' (' + new_v + '): new primed package\n\n'
 
     for src_pkg, pkg_data in sorted(src_pkgs.items()):
         changes += ', '.join(pkg_data.debs)
-        changes += f' (built from {src_pkg}) updated from '
-        changes += f'{pkg_data.old_v} to {pkg_data.new_v}:\n\n'
+        changes += ' (built from ' + src_pkg + ') updated from '
+        changes += pkg_data.old_v + ' to ' + pkg_data.new_v + ':\n\n'
         changes += pkg_data.changes
 
     for pkg, old_v in sorted(old_packages.items()):
         if pkg not in new_packages:
-            changes += f'{pkg}: not primed anymore\n\n'
+            changes += pkg + ': not primed anymore\n\n'
 
     return changes
 
@@ -222,11 +233,17 @@ def read_commit_hash() -> str:
     return subprocess.check_output(['git', 'rev-parse', 'HEAD']).decode('ascii').strip()
 
 
+def remove_suffix(input_string, suffix):
+    if suffix and input_string.endswith(suffix):
+        return input_string[:-len(suffix)]
+    return input_string
+
+
 def read_remote_git_url() -> str:
     remote_url = subprocess.check_output(['git', 'remote', 'get-url', 'origin']).decode('ascii').strip()
     if remote_url.startswith("git@github.com:"):
         remote_url = remote_url.replace("git@github.com:", "https://github.com/")
-    return remote_url.removesuffix(".git")
+    return remove_suffix(remote_url, ".git")
 
 
 def log_between_commits(name, start, end):
@@ -237,7 +254,7 @@ def log_between_commits(name, start, end):
         # should only happen if the branch has diverged so much that the previous
         # release commit does not exist in the current fork. In this case let us
         # notify that we could not generate the changelog
-        print(f"Failed to run 'git log' for the current repo starting at commit {start}, has branch diverged too much?")
+        print(f"Failed to run 'git log' for the current repo starting at commit {start}, has branch diverged to much?")
         return f'No detected changes for the {name} snap\n\n'
 
 
@@ -265,7 +282,7 @@ def main():
     # add a header that helps us audit where the current build is
     # sourced from.
     now = datetime.now()
-    changes = f'{now.strftime("%d/%m/%Y")}, commit {read_remote_git_url()}/tree/{ccommit}\n\n'
+    changes = f"{now.strftime("%d/%m/%Y")}, commit {read_remote_git_url()}/tree/{ccommit}\n\n"
     changes += f'[ Changes in the {args.name} snap ]\n\n'
 
     # Is there a previous commit? Then we get a log between them
